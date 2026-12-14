@@ -4,7 +4,7 @@
 //!   - GP0  → WS2812 data line (16-LED strip showing flowing molten iron)
 //!   - GP25 → onboard LED (pulsing furnace indicator)
 //!
-//! Runs on Raspberry Pi Pico 2 (RP2350, Cortex-M33).
+//! Runs on Raspberry Pi Pico (RP2040, Cortex-M0+) or Pico 2 (RP2350, Cortex-M33).
 
 #![no_std]
 #![no_main]
@@ -15,6 +15,7 @@ mod ws2812;
 
 use defmt::*;
 use defmt_rtt as _;
+use embedded_hal::delay::DelayNs;
 #[cfg(target_arch = "riscv32")]
 use panic_halt as _;
 #[cfg(target_arch = "arm")]
@@ -38,11 +39,14 @@ pub static BOOT2: [u8; 256] = rp2040_boot2::BOOT_LOADER_W25Q080;
 #[cfg(rp2350)]
 pub static IMAGE_DEF: hal::block::ImageDef = hal::block::ImageDef::secure_exe();
 
-/// External crystal on the Pico 2 board is 12 MHz.
+/// External crystal on the Pico board is 12 MHz.
 const XTAL_FREQ_HZ: u32 = 12_000_000u32;
 
 /// GPIO pin used for the WS2812 data line.
 const WS2812_DATA_PIN: u8 = 0;
+
+/// Number of LEDs on the strip.
+const NUM_LEDS: usize = iron_flow::NUM_LEDS;
 
 /// Frame duration for the main loop (33 ms ≈ 30 fps).
 const FRAME_DURATION_US: u32 = 33_000;
@@ -73,7 +77,7 @@ fn main() -> ! {
     let mut timer = hal::Timer::new(pac.TIMER, &mut pac.RESETS, &clocks);
 
     #[cfg(rp2350)]
-    let timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
+    let mut timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
 
     let sio = hal::Sio::new(pac.SIO);
 
@@ -88,7 +92,16 @@ fn main() -> ! {
     let _ws2812_pin = pins.gpio0.into_function::<hal::gpio::FunctionPio0>();
 
     // GP25 → onboard LED for furnace indicator.
-    let furnace_pin = pins.gpio25.into_push_pull_output();
+    let mut furnace_pin = pins.gpio25.into_push_pull_output();
+
+    // Diagnostic: blink LED 3 times fast to confirm we reach this point.
+    use embedded_hal::digital::OutputPin;
+    for _ in 0..3 {
+        let _ = furnace_pin.set_high();
+        timer.delay_ms(100);
+        let _ = furnace_pin.set_low();
+        timer.delay_ms(100);
+    }
 
     // Initialize WS2812 driver on PIO0 SM0.
     let mut strip = ws2812::ws2812_init(pac.PIO0, &mut pac.RESETS, WS2812_DATA_PIN);
@@ -97,18 +110,32 @@ fn main() -> ! {
     let mut furnace_led = furnace::FurnaceLed::new(furnace_pin);
     let mut iron_flow = iron_flow::IronFlow::new();
 
-    // Turn off all strip LEDs initially.
-    strip.write(iron_flow.frame());
+    // ── Startup self-test: light all LEDs solid colors sequentially ──
+    info!("Self-test: red");
+    strip.write(&[ws2812::Rgb::new(80, 0, 0); NUM_LEDS]);
+    timer.delay_ms(500);
 
-    info!("Initialization complete, entering main loop");
+    info!("Self-test: green");
+    strip.write(&[ws2812::Rgb::new(0, 80, 0); NUM_LEDS]);
+    timer.delay_ms(500);
+
+    info!("Self-test: blue");
+    strip.write(&[ws2812::Rgb::new(0, 0, 80); NUM_LEDS]);
+    timer.delay_ms(500);
+
+    info!("Self-test: off");
+    strip.write(&[ws2812::Rgb::BLACK; NUM_LEDS]);
+    timer.delay_ms(200);
+
+    info!("Self-test passed, entering main loop");
 
     let mut last_frame = timer.get_counter();
     let mut frame_count: u32 = 0;
 
     loop {
         let now = timer.get_counter();
-        let elapsed_us = now.duration_since_epoch().to_micros() as u32
-            - last_frame.duration_since_epoch().to_micros() as u32;
+        let elapsed = now - last_frame;
+        let elapsed_us = elapsed.to_micros() as u32;
 
         if elapsed_us >= FRAME_DURATION_US {
             last_frame = now;
@@ -124,7 +151,7 @@ fn main() -> ! {
             furnace_led.update(FRAME_DURATION_US / 1000);
 
             if frame_count % 30 == 0 {
-                info!("frame={}, iron head advancing", frame_count);
+                info!("frame={}", frame_count);
             }
         }
     }

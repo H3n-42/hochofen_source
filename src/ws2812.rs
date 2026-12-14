@@ -3,11 +3,21 @@
 //! Drives a chain of WS2812 (NeoPixel) LEDs from a single GPIO data pin
 //! via a PIO state machine. Each LED receives a 24-bit GRB color value.
 
-use pio::{Assembler, JmpCondition, OutDestination, SideSet, Wrap, RP2040_MAX_PROGRAM_SIZE};
-use rp235x_hal::{
+use pio::{
+    Assembler, JmpCondition, OutDestination, SetDestination, SideSet, Wrap,
+    RP2040_MAX_PROGRAM_SIZE,
+};
+
+#[cfg(rp2040)]
+use rp2040_hal as hal;
+#[cfg(rp2350)]
+use rp235x_hal as hal;
+
+use hal::{
     pac::PIO0,
     pio::{
-        PIOBuilder, PIOExt, Running, ShiftDirection, StateMachine, Tx, ValidStateMachine,
+        PIOBuilder, PIOExt, PinDir, PinState, Running, ShiftDirection, StateMachine, Tx,
+        ValidStateMachine,
     },
 };
 
@@ -44,6 +54,9 @@ fn ws2812_program() -> pio::Program<{ RP2040_MAX_PROGRAM_SIZE }> {
     let mut a =
         Assembler::<{ RP2040_MAX_PROGRAM_SIZE }>::new_with_side_set(SideSet::new(false, 1, false));
 
+    // Set the data pin direction to output once at startup.
+    a.set(SetDestination::PINDIRS, 1);
+
     let mut bitloop = a.label();
     let mut do_zero = a.label();
 
@@ -59,47 +72,56 @@ fn ws2812_program() -> pio::Program<{ RP2040_MAX_PROGRAM_SIZE }> {
     a.nop_with_delay_and_side_set(7, 0);
 
     let prog = a.assemble_program();
-    // Wrap from the last instruction (index 3) back to bitloop (index 0).
+    // Wrap from the last instruction (index 4) back to bitloop (index 1).
     prog.set_wrap(Wrap {
-        source: 3,
-        target: 0,
+        source: 4,
+        target: 1,
     })
 }
 
 /// Handle to a running WS2812 driver on one PIO state machine.
 pub struct Ws2812<SM: ValidStateMachine> {
     tx: Tx<SM>,
-    _sm: StateMachine<SM, Running>,
+    sm: StateMachine<SM, Running>,
 }
 
 impl<SM: ValidStateMachine> Ws2812<SM> {
     /// Send a frame of colors to the strip. `pixels.len()` = number of LEDs.
     /// Blocks until all data has been pushed into the TX FIFO.
+    ///
+    /// After the last pixel, waits for the TX FIFO to drain so the strip
+    /// sees the required >50 µs reset (low) period before the next frame.
     pub fn write(&mut self, pixels: &[Rgb]) {
         for px in pixels {
             while !self.tx.write(px.to_grb_word()) {
                 core::hint::spin_loop();
             }
         }
+        // Wait for all data to be shifted out so the line goes low
+        // (autopull stalls on empty FIFO → line stays low = reset pulse).
+        while !self.tx.is_empty() {
+            core::hint::spin_loop();
+        }
     }
 }
 
 /// Initialize a WS2812 driver on PIO0 SM0 using the given data pin.
 ///
-/// `data_pin_num` is the GPIO number (e.g. 0 for GP0) that is already
-/// configured to `FunctionPio0`.
+/// `data_pin_num` is the GPIO number (e.g. 0 for GP0) already configured
+/// to `FunctionPio0`.
 pub fn ws2812_init(
     pio: PIO0,
-    resets: &mut rp235x_hal::pac::RESETS,
+    resets: &mut hal::pac::RESETS,
     data_pin_num: u8,
-) -> Ws2812<(PIO0, rp235x_hal::pio::SM0)> {
+) -> Ws2812<(PIO0, hal::pio::SM0)> {
     let (mut pio, sm0, _sm1, _sm2, _sm3) = pio.split(resets);
 
     let program = ws2812_program();
     let installed = pio.install(&program).unwrap();
 
-    let (sm, _rx, tx) = PIOBuilder::from_installed_program(installed)
+    let (mut sm, _rx, tx) = PIOBuilder::from_installed_program(installed)
         .out_pins(data_pin_num, 1)
+        .set_pins(data_pin_num, 1)
         .side_set_pin_base(data_pin_num)
         .autopull(true)
         .pull_threshold(24)
@@ -107,7 +129,12 @@ pub fn ws2812_init(
         .clock_divisor_fixed_point(8, 0)
         .build(sm0);
 
+    // Belt-and-suspenders: also set the pin direction via the SM.
+    sm.set_pindirs([(data_pin_num, PinDir::Output)]);
+    // Drive the line low initially.
+    sm.set_pins([(data_pin_num, PinState::Low)]);
+
     let sm = sm.start();
 
-    Ws2812 { tx, _sm: sm }
+    Ws2812 { tx, sm }
 }
